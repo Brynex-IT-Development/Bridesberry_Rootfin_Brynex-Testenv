@@ -1,6 +1,7 @@
 import SalesInvoice from "../model/SalesInvoice.js";
 import { nextGlobalSalesInvoice } from "../utils/nextSalesInvoice.js";
-import { updateStockOnInvoiceCreate, reverseStockOnInvoiceDelete } from "../utils/ultraEnhancedStockManagement.js";
+import { updateStockOnInvoiceCreate, reverseStockOnInvoiceDelete, getStockForInvoiceLine } from "../utils/ultraEnhancedStockManagement.js";
+import { computeInvoiceStockChanges } from "../utils/invoiceStockDiff.js";
 import { validateStockBeforeInvoice, validateStockAfterInvoice } from "../utils/stockValidationSystem.js";
 import Transaction from "../model/Transaction.js";
 import User from "../model/UserModel.js";
@@ -65,7 +66,51 @@ const allocatePaymentAmounts = (invoice) => {
   
   return { cash, bank, upi, rbl, paymentMethodForTransaction };
 };
- 
+
+const formatQty = (value) => String(Math.round(value * 100) / 100);
+
+// Lists every item that would go below zero stock if newInvoice replaced
+// oldInvoice (null when creating). Only quantities the change adds are checked,
+// so return, refund and cancel invoices, which give stock back, are never short.
+const findStockShortages = async (oldInvoice, newInvoice) => {
+  const { toDeduct } = computeInvoiceStockChanges(oldInvoice, newInvoice);
+  const needs = oldInvoice ? "more pcs" : "pcs";
+
+  const checks = Object.entries(toDeduct).flatMap(([warehouse, lineItems]) =>
+    lineItems.map(async (lineItem) => {
+      const { itemName, found, stockOnHand } = await getStockForInvoiceLine(lineItem, warehouse);
+      const quantity = lineItem.quantity;
+      if (found && quantity <= stockOnHand + 1e-9) return null;
+
+      const message = found
+        ? `${itemName}: needs ${formatQty(quantity)} ${needs}, only ${formatQty(stockOnHand)} available in ${warehouse}`
+        : `${itemName}: needs ${formatQty(quantity)} ${needs}, but has no stock in ${warehouse}`;
+      return { item: itemName, warehouse, quantity, available: found ? stockOnHand : 0, message };
+    })
+  );
+
+  return (await Promise.all(checks)).filter(Boolean);
+};
+
+const stockShortageResponse = (res, shortages) =>
+  res.status(400).json({
+    message: "Not enough stock:\n" + shortages.map((s) => s.message).join("\n"),
+    shortages,
+  });
+
+// Moves stock by the difference between two versions of an invoice. Runs one
+// warehouse at a time: each call saves the whole item document, so running
+// them in parallel could lose an update.
+const applyInvoiceStockChanges = async (oldInvoice, newInvoice) => {
+  const { toDeduct, toRestore } = computeInvoiceStockChanges(oldInvoice, newInvoice);
+  for (const [warehouse, lineItems] of Object.entries(toRestore)) {
+    await reverseStockOnInvoiceDelete(lineItems, warehouse);
+  }
+  for (const [warehouse, lineItems] of Object.entries(toDeduct)) {
+    await updateStockOnInvoiceCreate(lineItems, warehouse);
+  }
+};
+
 // Create a new sales invoice
 export const createSalesInvoice = async (req, res) => {
   try {
@@ -187,6 +232,13 @@ export const createSalesInvoice = async (req, res) => {
           requestedStore: invoiceData.branch
         });
       }
+    }
+
+    // Refuse a sale the stock cannot cover. The deduction itself runs after the
+    // response and stops at zero, so it cannot refuse anything.
+    const shortages = await findStockShortages(null, invoiceData);
+    if (shortages.length > 0) {
+      return stockShortageResponse(res, shortages);
     }
 
     // Resolve final invoice number
@@ -533,6 +585,14 @@ export const updateSalesInvoice = async (req, res) => {
     const { id } = req.params;
     const userId = req.body.userId;
 
+    // The saved invoice is what its stock was deducted for.
+    const previousInvoice = await SalesInvoice.findById(id).lean();
+    if (!previousInvoice) {
+      return res
+        .status(404)
+        .json({ message: "Sales invoice not found" });
+    }
+
     // Get user to check store access control
     if (userId) {
       const trimmedUserId = (userId || "").toString().trim();
@@ -579,6 +639,12 @@ export const updateSalesInvoice = async (req, res) => {
       req.body.returnStatus = req.body.returnStatus.toLowerCase();
     }
 
+    // A return sends the original invoice's remaining quantities. The return
+    // invoice has already put the returned stock back, so this update must not
+    // move stock again.
+    const isReturnUpdate = req.body.returnStatus === "partial" || req.body.returnStatus === "full";
+    const changesStock = !isReturnUpdate && Array.isArray(req.body.lineItems);
+
     // Validate split payment amounts if split payment is selected
     if (req.body.isSplitPayment && req.body.splitPaymentAmounts) {
       const splitCash = parseFloat(req.body.splitPaymentAmounts.cash || 0) || 0;
@@ -600,6 +666,15 @@ export const updateSalesInvoice = async (req, res) => {
       }
     }
 
+    // Only the stock the edit adds is checked: the saved quantities are
+    // already deducted.
+    if (changesStock) {
+      const shortages = await findStockShortages(previousInvoice, { ...previousInvoice, ...req.body });
+      if (shortages.length > 0) {
+        return stockShortageResponse(res, shortages);
+      }
+    }
+
     const invoice = await SalesInvoice.findByIdAndUpdate(
       id,
       req.body,
@@ -612,10 +687,18 @@ export const updateSalesInvoice = async (req, res) => {
         .json({ message: "Sales invoice not found" });
     }
 
+    if (changesStock) {
+      try {
+        await applyInvoiceStockChanges(previousInvoice, invoice.toObject());
+      } catch (stockError) {
+        console.error("❌ Error adjusting stock for edited invoice:", stockError);
+        // Don't fail the invoice update if the stock adjustment fails
+      }
+    }
+
     // ✅ UPDATE CORRESPONDING FINANCIAL TRANSACTION
     // Skip payment field updates when this is a return-triggered update (returnStatus set)
     // to preserve the original invoice's cash/bank/upi/amount in the day book
-    const isReturnUpdate = req.body.returnStatus === "partial" || req.body.returnStatus === "full";
     try {
       if (isReturnUpdate) {
         // Do NOT update billValue on the original invoice's transaction when a return is processed.
@@ -715,13 +798,9 @@ export const deleteSalesInvoice = async (req, res) => {
       });
     }
 
-    // ✅ REVERSE STOCK FOR BOOKING INVOICES
+    // ✅ PUT BACK THE STOCK THE INVOICE TOOK (from the warehouse it was deducted in)
     try {
-      if (invoiceToDelete.category === "booking" && invoiceToDelete.lineItems && invoiceToDelete.lineItems.length > 0) {
-        const warehouse = invoiceToDelete.warehouse || "Warehouse";
-        await reverseStockOnInvoiceDelete(invoiceToDelete.lineItems, warehouse);
-        console.log("✅ Stock reversed successfully for deleted booking invoice");
-      }
+      await applyInvoiceStockChanges(invoiceToDelete.toObject(), null);
     } catch (stockError) {
       console.error("❌ Error reversing stock:", stockError);
       // Don't fail the deletion if stock reversal fails

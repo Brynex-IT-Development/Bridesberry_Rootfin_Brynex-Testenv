@@ -514,13 +514,15 @@ const SalesInvoiceDetail = () => {
 
       const result = await returnResponse.json();
 
+      // Each return row was made from one invoice row. Match them row by row,
+      // not by item: two rows of the same item are reduced separately.
       const updatedLineItems = invoice.lineItems
-        .map((originalItem) => {
-          const returnedItem = itemsToReturn.find(
-            (ret) => (ret.itemData?._id || ret.item) === (originalItem.itemData?._id || originalItem.item)
-          );
+        .map((originalItem, index) => {
+          const returnedItem = originalItem._id
+            ? returnItems.find((ret) => String(ret._id) === String(originalItem._id))
+            : returnItems[index];
 
-          if (!returnedItem) {
+          if (!returnedItem || !(returnedItem.returnQuantity > 0)) {
             return originalItem;
           }
 

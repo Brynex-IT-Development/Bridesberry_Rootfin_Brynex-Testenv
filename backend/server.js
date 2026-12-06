@@ -140,17 +140,21 @@ app.get("/api/test", (_req, res) => {
   res.json({ message: "API is working", routes: ["/api/purchase/vendors", "/api/purchase/bills", "/api/purchase/orders", "/api/purchase/receives"] });
 });
 
+// Database configuration: can use 'mongodb', 'postgresql', or 'both'.
+// Compared case-insensitively, so DB_TYPE=MongoDB works too.
+const DB_TYPE = (process.env.DB_TYPE || 'mongodb').toLowerCase().trim();
+
 // Database status endpoint
 app.get("/api/db-status", async (_req, res) => {
   try {
     const status = {
       environment: process.env.NODE_ENV || 'development',
-      dbType: process.env.DB_TYPE || 'mongodb',
+      dbType: DB_TYPE,
       databases: {}
     };
 
     // Check PostgreSQL
-    if (process.env.DB_TYPE === 'postgresql' || process.env.DB_TYPE === 'both') {
+    if (DB_TYPE === 'postgresql' || DB_TYPE === 'both') {
       try {
         const { getSequelize } = await import('./db/postgresql.js');
         const sequelize = getSequelize();
@@ -184,9 +188,6 @@ app.get("/api/db-status", async (_req, res) => {
 });
 
 // ── start server ────────────────────────────────────────────
-// Database configuration: can use 'mongodb', 'postgresql', or 'both'
-const DB_TYPE = process.env.DB_TYPE || 'mongodb'; // 'mongodb', 'postgresql', or 'both'
-
 app.listen(PORT, async () => {
   try {
     const connectedDbs = [];

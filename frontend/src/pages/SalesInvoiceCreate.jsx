@@ -31,8 +31,51 @@ const useKeyboardShortcut = (key, ctrlKey, callback) => {
   }, [key, ctrlKey, callback]);
 };
 
+// Rows with the same key sell from the same stock.
+const getItemKey = (itemData) => {
+  const id = itemData?._id || itemData?.id;
+  return id ? String(id) : null;
+};
+
+const isMainWarehouse = (warehouse) => String(warehouse || "").toLowerCase().trim() === "warehouse";
+
+// Stock of the item that can be sold from the warehouse. "Warehouse" means the
+// combined stock of every warehouse.
+const getStockForWarehouse = (itemData, warehouse) => {
+  const warehouseStocks = itemData?.warehouseStocks;
+  if (!warehouse || !Array.isArray(warehouseStocks)) return 0;
+
+  const stockOf = (ws) => parseFloat(ws.availableForSale) || parseFloat(ws.stockOnHand) || 0;
+
+  if (isMainWarehouse(warehouse)) {
+    return warehouseStocks.reduce((sum, ws) => sum + Math.max(0, stockOf(ws)), 0);
+  }
+
+  const target = mapLocNameToWarehouse(warehouse).toLowerCase().trim();
+  const matchingStock = warehouseStocks.find((ws) => {
+    if (!ws?.warehouse) return false;
+    const stockWarehouse = mapLocNameToWarehouse(ws.warehouse.toString()).toLowerCase().trim();
+    return stockWarehouse === target || stockWarehouse.includes(target) || target.includes(stockWarehouse);
+  });
+  return matchingStock ? stockOf(matchingStock) : 0;
+};
+
+const STOCK_RETURNING_CATEGORIES = ["return", "refund", "cancel"];
+
 // ItemDropdown Component - filters items by warehouse
-const ItemDropdown = ({ rowId, value, onChange, warehouse, onNewItem, isStoreUser = false }) => {
+// getReservedQty(key): quantity of that item in the invoice's other rows.
+// getCreditQty(key): quantity the saved invoice already took from stock (edit mode).
+const ItemDropdown = ({
+  rowId,
+  value,
+  onChange,
+  warehouse,
+  onNewItem,
+  isStoreUser = false,
+  getReservedQty,
+  getCreditQty,
+  rowQuantity,
+}) => {
   const API_URL = baseUrl?.baseUrl?.replace(/\/$/, "") || "http://localhost:7000";
   const buttonRef = useRef(null);
   const dropdownRef = useRef(null);
@@ -264,7 +307,8 @@ const ItemDropdown = ({ rowId, value, onChange, warehouse, onNewItem, isStoreUse
     // 2. There's a search term (user typed/scanned something)
     // 3. Exactly 1 filtered item
     // 4. Item is not already selected
-    if (isOpen && searchTerm && searchTerm.length >= 3 && filteredItems.length === 1 && !selectedItem) {
+    // 5. The item still has stock this row can take
+    if (isOpen && searchTerm && searchTerm.length >= 3 && filteredItems.length === 1 && !selectedItem && getRemainingStock(filteredItems[0]) > 0) {
       console.log(`🎯 INVOICE AUTO-SELECT: Only 1 item matches "${searchTerm}"`);
       console.log(`   Item:`, filteredItems[0]);
       
@@ -278,38 +322,71 @@ const ItemDropdown = ({ rowId, value, onChange, warehouse, onNewItem, isStoreUse
     }
   }, [isOpen, searchTerm, filteredItems, selectedItem]);
 
+  // Stock of the item in the selected warehouse - use availableForSale directly (same as item details page).
+  // "Warehouse", or no warehouse, shows the combined stock of all warehouses.
+  const getAvailableStock = (item) => {
+    if (!item.warehouseStocks || !Array.isArray(item.warehouseStocks)) return 0;
+
+    if (!warehouse || isMainWarehouse(warehouse)) {
+      return item.warehouseStocks.reduce((sum, ws) => {
+        // Use availableForSale directly, fallback to stockOnHand if not available
+        const availableForSale = parseFloat(ws.availableForSale) || parseFloat(ws.stockOnHand) || 0;
+        return sum + Math.max(0, availableForSale);
+      }, 0);
+    }
+
+    // Use warehouse mapping to normalize target warehouse name
+    const targetWarehouseLower = mapLocNameToWarehouse(warehouse).toLowerCase().trim();
+
+    const matchingStock = item.warehouseStocks.find(ws => {
+      if (!ws.warehouse) return false;
+
+      // Normalize the stock warehouse name using the same mapping
+      const stockWarehouse = mapLocNameToWarehouse(ws.warehouse.toString()).toLowerCase().trim();
+
+      // Store users cannot see warehouse stock (confidential)
+      if (isStoreUser && stockWarehouse === "warehouse") {
+        return false;
+      }
+
+      // Check for exact match first, then partial matches
+      return stockWarehouse === targetWarehouseLower ||
+             stockWarehouse.includes(targetWarehouseLower) ||
+             targetWarehouseLower.includes(stockWarehouse);
+    });
+
+    if (!matchingStock) return 0;
+    // Use availableForSale directly, fallback to stockOnHand if not available
+    const availableForSale = parseFloat(matchingStock.availableForSale) || parseFloat(matchingStock.stockOnHand) || 0;
+    return Math.max(0, availableForSale);
+  };
+
+  const getReservedStock = (item) => {
+    const key = getItemKey(item);
+    return key && getReservedQty ? getReservedQty(key) : 0;
+  };
+
+  // The most this row may hold of the item: its stock, plus what the saved
+  // invoice already took, minus what the other rows hold.
+  const getRemainingStock = (item) => {
+    const key = getItemKey(item);
+    const credit = key && getCreditQty ? getCreditQty(key) : 0;
+    return Math.max(0, getAvailableStock(item) + credit - getReservedStock(item));
+  };
+
+  // How many more of the item can still go on the invoice.
+  const selectedKey = value && typeof value === "object" ? getItemKey(value) : null;
+  const getFreeStock = (item) => {
+    const own = selectedKey && getItemKey(item) === selectedKey ? (parseFloat(rowQuantity) || 0) : 0;
+    return Math.max(0, getRemainingStock(item) - own);
+  };
+
   const handleSelectItem = (item) => {
+    if (getRemainingStock(item) <= 0) return;
     onChange(item);
     setSelectedItem(item);
     setIsOpen(false);
     setSearchTerm("");
-  };
-
-  const getStockInWarehouse = (item, targetWarehouse, isStoreUserParam = false) => {
-    if (!item.warehouseStocks || !Array.isArray(item.warehouseStocks) || !targetWarehouse) return 0;
-    
-    // Use warehouse mapping to normalize target warehouse name
-    const normalizedTargetWarehouse = mapLocNameToWarehouse(targetWarehouse);
-    const targetWarehouseLower = normalizedTargetWarehouse.toLowerCase().trim();
-    
-    const matchingStock = item.warehouseStocks.find(ws => {
-      if (!ws.warehouse) return false;
-      
-      // Normalize the stock warehouse name using the same mapping
-      const normalizedStockWarehouse = mapLocNameToWarehouse(ws.warehouse.toString());
-      const stockWarehouse = normalizedStockWarehouse.toLowerCase().trim();
-      
-      // Store users cannot see warehouse stock (confidential)
-      if (isStoreUserParam && stockWarehouse === "warehouse") {
-        return false;
-      }
-      
-      return stockWarehouse === targetWarehouseLower || 
-             stockWarehouse.includes(targetWarehouseLower) ||
-             targetWarehouseLower.includes(stockWarehouse);
-    });
-    
-    return matchingStock ? (parseFloat(matchingStock.stockOnHand) || 0) : 0;
   };
 
   const dropdownPortal = isOpen ? (
@@ -346,51 +423,9 @@ const ItemDropdown = ({ rowId, value, onChange, warehouse, onNewItem, isStoreUse
             </div>
           ) : (
             filteredItems.map((item) => {
-              // Get available stock - use availableForSale directly (same as item details page)
-              const getAvailableStock = (item, targetWarehouse, isStoreUserParam = false) => {
-                if (!item.warehouseStocks || !Array.isArray(item.warehouseStocks) || !targetWarehouse) return 0;
-                
-                // Use warehouse mapping to normalize target warehouse name
-                const normalizedTargetWarehouse = mapLocNameToWarehouse(targetWarehouse);
-                const targetWarehouseLower = normalizedTargetWarehouse.toLowerCase().trim();
-                
-                const matchingStock = item.warehouseStocks.find(ws => {
-                  if (!ws.warehouse) return false;
-                  
-                  // Normalize the stock warehouse name using the same mapping
-                  const normalizedStockWarehouse = mapLocNameToWarehouse(ws.warehouse.toString());
-                  const stockWarehouse = normalizedStockWarehouse.toLowerCase().trim();
-                  
-                  if (isStoreUserParam && stockWarehouse === "warehouse") {
-                    return false;
-                  }
-                  
-                  // Check for exact match first, then partial matches
-                  return stockWarehouse === targetWarehouseLower || 
-                         stockWarehouse.includes(targetWarehouseLower) ||
-                         targetWarehouseLower.includes(stockWarehouse);
-                });
-                
-                if (!matchingStock) return 0;
-                // Use availableForSale directly, fallback to stockOnHand if not available
-                const availableForSale = parseFloat(matchingStock.availableForSale) || parseFloat(matchingStock.stockOnHand) || 0;
-                return Math.max(0, availableForSale);
-              };
-
-              // Get total available stock (all warehouses combined)
-              const getTotalAvailableStock = (item) => {
-                if (!item.warehouseStocks || !Array.isArray(item.warehouseStocks)) return 0;
-                return item.warehouseStocks.reduce((sum, ws) => {
-                  // Use availableForSale directly, fallback to stockOnHand if not available
-                  const availableForSale = parseFloat(ws.availableForSale) || parseFloat(ws.stockOnHand) || 0;
-                  return sum + Math.max(0, availableForSale);
-                }, 0);
-              };
-              
-              // For "Warehouse", show combined stock from all warehouses
-              const isWarehouse = warehouse && warehouse.toLowerCase().trim() === "warehouse";
-              const availableStock = isWarehouse ? getTotalAvailableStock(item) : (warehouse ? getAvailableStock(item, warehouse, isStoreUser) : getTotalAvailableStock(item));
-              const isOutOfStock = availableStock <= 0;
+              const isOutOfStock = getRemainingStock(item) <= 0;
+              const outOfStockLabel = getReservedStock(item) > 0 ? "(All stock already added)" : "(Out of Stock)";
+              const freeStock = getFreeStock(item);
               const purchaseRate = typeof item.sellingPrice === 'number' ? item.sellingPrice : (typeof item.costPrice === 'number' ? item.costPrice : 0);
               const isSelected = (typeof value === 'object' && value?._id === item._id) || 
                                  (typeof value === 'string' && value === (item.itemName || item._id));
@@ -410,7 +445,7 @@ const ItemDropdown = ({ rowId, value, onChange, warehouse, onNewItem, isStoreUse
                     <div className="flex-1 min-w-0">
                       <div className={`text-sm font-semibold ${isSelected ? "text-[#4f46e5]" : "text-[#111827]"}`}>
                         {item.itemName || "Unnamed Item"}
-                        {isOutOfStock && <span className="ml-2 text-xs font-normal text-[#ef4444]">(Out of Stock)</span>}
+                        {isOutOfStock && <span className="ml-2 text-xs font-normal text-[#ef4444]">{outOfStockLabel}</span>}
                       </div>
                       <div className="text-xs text-[#9ca3af] mt-0.5">
                         SKU: {item.sku || "N/A"} · Purchase Rate: ₹{purchaseRate.toFixed(2)}
@@ -418,8 +453,8 @@ const ItemDropdown = ({ rowId, value, onChange, warehouse, onNewItem, isStoreUse
                     </div>
                     <div className="text-right shrink-0">
                       <div className="text-xs text-[#6b7280]">Stock on Hand</div>
-                      <div className={`text-sm font-semibold ${isOutOfStock ? "text-[#ef4444]" : "text-[#16a34a]"}`}>
-                        {availableStock.toFixed(2)} pcs
+                      <div className={`text-sm font-semibold ${freeStock <= 0 ? "text-[#ef4444]" : "text-[#16a34a]"}`}>
+                        {freeStock.toFixed(2)} pcs
                       </div>
                     </div>
                   </div>
@@ -922,6 +957,9 @@ const SalesInvoiceCreate = () => {
     rbl: ""
   });
   const [lineItems, setLineItems] = useState([blankLineItem()]);
+  // Edit mode: the stock the saved invoice already took, per item key, and the
+  // warehouse it took it from. That stock is free for this invoice to use again.
+  const [originalStockUse, setOriginalStockUse] = useState({ warehouse: "", qtyByItem: {} });
   const [selectedItems, setSelectedItems] = useState(new Set());
   const [tdsEnabled, setTdsEnabled] = useState(true);
   const [tax, setTax] = useState("");
@@ -1646,6 +1684,55 @@ const SalesInvoiceCreate = () => {
     setSelectedBulkItems([]);
   };
 
+  // Quantity of the item in every row except excludeRowId.
+  const getQtyInOtherRows = (itemKey, excludeRowId) => {
+    if (!itemKey) return 0;
+    return lineItems.reduce((sum, row) => {
+      if (row.id === excludeRowId || getItemKey(row.itemData) !== itemKey) return sum;
+      return sum + (parseFloat(row.quantity) || 0);
+    }, 0);
+  };
+
+  const toStockWarehouse = (name) => mapLocNameToWarehouse(name).toLowerCase().trim();
+
+  // Quantity the saved invoice already took from stock for the item. It only
+  // counts while the invoice still sells from the warehouse it was saved with.
+  const getOriginalQty = (itemKey) => {
+    if (!isEditMode || !itemKey) return 0;
+    const currentWarehouse = warehouse || branch || "Warehouse";
+    if (toStockWarehouse(currentWarehouse) !== toStockWarehouse(originalStockUse.warehouse)) return 0;
+    return originalStockUse.qtyByItem[itemKey] || 0;
+  };
+
+  // Stock the invoice may use for the item, across all its rows.
+  const getUsableStock = (itemData) =>
+    getStockForWarehouse(itemData, warehouse) + getOriginalQty(getItemKey(itemData));
+
+  // Saved rows keep a copy of the item's stock from when it was picked. Replace
+  // it with the current stock so edit-mode limits are not stale.
+  const refreshLineItemStock = async () => {
+    try {
+      const response = await fetch(`${API_URL}/api/shoe-sales/items?page=1&limit=10000`);
+      if (!response.ok) throw new Error("Failed to fetch items");
+      const data = await response.json();
+      const itemsList = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : []);
+
+      const stockByKey = new Map();
+      itemsList.forEach((listItem) => {
+        const key = getItemKey(listItem);
+        if (key) stockByKey.set(key, listItem.warehouseStocks || []);
+      });
+
+      setLineItems((prev) => prev.map((row) => {
+        const key = getItemKey(row.itemData);
+        if (!key || !stockByKey.has(key)) return row;
+        return { ...row, itemData: { ...row.itemData, warehouseStocks: stockByKey.get(key) } };
+      }));
+    } catch (error) {
+      console.error("Error refreshing stock for invoice rows:", error);
+    }
+  };
+
   // Handle saving invoice
   const handleSaveInvoice = async (status = "sent") => {
     // Validate required fields
@@ -1733,47 +1820,24 @@ const SalesInvoiceCreate = () => {
       return;
     }
 
-    // Validate stock for each line item
+    // Validate stock per item: rows with the same item share its stock
     const stockValidationErrors = [];
+    const checkedItemKeys = new Set();
     for (const item of lineItems) {
       if (!item.item || !item.quantity) continue;
-      
+
       const itemData = item.itemData;
       if (!itemData) continue;
-      
-      // Calculate available stock for this item
-      let availableStock = 0;
-      if (warehouse && itemData.warehouseStocks && Array.isArray(itemData.warehouseStocks)) {
-        const targetWarehouseLower = warehouse.toLowerCase().trim();
-        
-        if (targetWarehouseLower === "warehouse") {
-          // Show total stock from all warehouses
-          availableStock = itemData.warehouseStocks.reduce((sum, ws) => {
-            const stock = parseFloat(ws.availableForSale) || parseFloat(ws.stockOnHand) || 0;
-            return sum + Math.max(0, stock);
-          }, 0);
-        } else {
-          // For specific warehouse, find matching warehouse stock
-          const normalizedTargetWarehouse = mapLocNameToWarehouse(warehouse);
-          const normalizedTargetWarehouseLower = normalizedTargetWarehouse.toLowerCase().trim();
-          
-          const matchingStock = itemData.warehouseStocks.find(ws => {
-            if (!ws.warehouse) return false;
-            const normalizedStockWarehouse = mapLocNameToWarehouse(ws.warehouse.toString());
-            const stockWarehouse = normalizedStockWarehouse.toLowerCase().trim();
-            
-            return stockWarehouse === normalizedTargetWarehouseLower || 
-                   stockWarehouse.includes(normalizedTargetWarehouseLower) ||
-                   normalizedTargetWarehouseLower.includes(stockWarehouse);
-          });
-          
-          if (matchingStock) {
-            availableStock = parseFloat(matchingStock.availableForSale) || parseFloat(matchingStock.stockOnHand) || 0;
-          }
-        }
+
+      const itemKey = getItemKey(itemData);
+      let quantity = parseFloat(item.quantity) || 0;
+      if (itemKey) {
+        if (checkedItemKeys.has(itemKey)) continue;
+        checkedItemKeys.add(itemKey);
+        quantity += getQtyInOtherRows(itemKey, item.id);
       }
-      
-      const quantity = parseFloat(item.quantity) || 0;
+
+      const availableStock = getUsableStock(itemData);
       if (quantity > availableStock) {
         stockValidationErrors.push({
           itemName: itemData.itemName || item.item,
@@ -2184,10 +2248,32 @@ Customer Service Available`;
             setSplitPaymentAmounts(invoiceData.splitPaymentAmounts || { cash: "", bank: "", upi: "", rbl: "" });
           }
           
-          // Set line items
+          // Set line items. Saved rows have an _id but no id, and every row
+          // handler finds its row by id.
           if (invoiceData.lineItems && invoiceData.lineItems.length > 0) {
-            setLineItems(invoiceData.lineItems);
+            setLineItems(invoiceData.lineItems.map((row, index) => ({
+              ...row,
+              id: row.id || String(row._id || `${Date.now()}-${index}`),
+            })));
           }
+
+          // Stock is already net of this invoice's quantities, so they are
+          // available to it again. Returns, refunds and cancels put stock back
+          // instead of taking it.
+          const qtyByItem = {};
+          const categoryLower = String(invoiceData.category || "").toLowerCase().trim();
+          if (!STOCK_RETURNING_CATEGORIES.includes(categoryLower)) {
+            (invoiceData.lineItems || []).forEach((row) => {
+              const key = getItemKey(row.itemData);
+              const quantity = parseFloat(row.quantity) || 0;
+              if (key && quantity > 0) qtyByItem[key] = (qtyByItem[key] || 0) + quantity;
+            });
+          }
+          setOriginalStockUse({
+            warehouse: invoiceData.warehouse || invoiceData.branch || "Warehouse",
+            qtyByItem,
+          });
+          refreshLineItemStock();
           
           // Set discount
           if (invoiceData.discount) {
@@ -2633,44 +2719,23 @@ Customer Service Available`;
     const lineItem = lineItems.find(item => item.id === id);
     if (lineItem && lineItem.itemData) {
       const itemData = lineItem.itemData;
-      
-      // Calculate available stock using same logic as display
-      let availableStock = 0;
-      if (warehouse && itemData.warehouseStocks && Array.isArray(itemData.warehouseStocks)) {
-        const targetWarehouseLower = warehouse.toLowerCase().trim();
-        
-        if (targetWarehouseLower === "warehouse") {
-          // Show total stock from all warehouses
-          availableStock = itemData.warehouseStocks.reduce((sum, ws) => {
-            const stock = parseFloat(ws.availableForSale) || parseFloat(ws.stockOnHand) || 0;
-            return sum + Math.max(0, stock);
-          }, 0);
-        } else {
-          // For specific warehouse, find matching warehouse stock
-          const normalizedTargetWarehouse = mapLocNameToWarehouse(warehouse);
-          const normalizedTargetWarehouseLower = normalizedTargetWarehouse.toLowerCase().trim();
-          
-          const matchingStock = itemData.warehouseStocks.find(ws => {
-            if (!ws.warehouse) return false;
-            const normalizedStockWarehouse = mapLocNameToWarehouse(ws.warehouse.toString());
-            const stockWarehouse = normalizedStockWarehouse.toLowerCase().trim();
-            
-            return stockWarehouse === normalizedTargetWarehouseLower || 
-                   stockWarehouse.includes(normalizedTargetWarehouseLower) ||
-                   normalizedTargetWarehouseLower.includes(stockWarehouse);
-          });
-          
-          if (matchingStock) {
-            availableStock = parseFloat(matchingStock.availableForSale) || parseFloat(matchingStock.stockOnHand) || 0;
-          }
-        }
-      }
-      
-      // Limit quantity to available stock
-      const limitedQuantity = Math.min(quantity, availableStock);
-      
-      if (quantity > availableStock && quantity > 0) {
-        showStockAlert(`⚠️ ${itemData.itemName || lineItem.item}: Only ${availableStock.toFixed(2)} pcs available`, 'warning');
+
+      // The item's stock is shared with the other rows that hold it
+      const usableStock = getUsableStock(itemData);
+      const inOtherRows = getQtyInOtherRows(getItemKey(itemData), id);
+      const remainingStock = Math.max(0, usableStock - inOtherRows);
+
+      // Limit quantity to the stock left for this row
+      const limitedQuantity = Math.min(quantity, remainingStock);
+
+      if (quantity > remainingStock && quantity > 0) {
+        const itemName = itemData.itemName || lineItem.item;
+        showStockAlert(
+          inOtherRows > 0
+            ? `⚠️ ${itemName}: Only ${usableStock.toFixed(2)} pcs available and ${inOtherRows} already added in other rows`
+            : `⚠️ ${itemName}: Only ${usableStock.toFixed(2)} pcs available`,
+          'warning'
+        );
       }
       
       handleLineItemChange(id, "quantity", limitedQuantity);
@@ -3075,10 +3140,11 @@ Customer Service Available`;
     
     // Add to existing line items (remove blank item if exists)
     setLineItems(prev => {
-      const filtered = prev.filter(item => {
-        const name = typeof item.item === 'string' ? item.item : (item.item?.itemName || item.itemDetails || "");
-        return name && name.trim() !== "";
-      });
+      // Drop only empty rows: a row picked from the dropdown has itemData even
+      // when its name is blank.
+      const filtered = prev.filter(item =>
+        Boolean(item.itemData) || String(item.item || item.itemDetails || "").trim() !== ""
+      );
       return [...filtered, ...newLineItems];
     });
 
@@ -3482,6 +3548,9 @@ Customer Service Available`;
                                     warehouse={warehouse}
                                     onNewItem={storeAccess.isAdmin ? () => navigate("/shoe-sales/items/new") : undefined}
                                     isStoreUser={storeAccess.isStoreUser}
+                                    getReservedQty={(key) => getQtyInOtherRows(key, item.id)}
+                                    getCreditQty={getOriginalQty}
+                                    rowQuantity={item.quantity}
                                   />
                                 </div>
                               </div>

@@ -442,8 +442,9 @@ export const reverseStockOnInvoiceDelete = async (lineItems, warehouse) => {
         // Mark the nested array as modified so Mongoose saves the changes
         group.markModified('items');
         
-        // Save the group
-        await group.save();
+        // Save the group. Validate only the changed stock, so an unrelated bad
+        // field cannot reject the reversal.
+        await group.save({ validateModifiedOnly: true });
         console.log(`✅ Stock reversed for group item "${itemName}": +${quantity} available, -${quantity} committed`);
         continue;
       }
@@ -502,8 +503,9 @@ export const reverseStockOnInvoiceDelete = async (lineItems, warehouse) => {
       // Mark the nested array as modified so Mongoose saves the changes
       shoeItem.markModified('warehouseStocks');
       
-      // Save the updated item
-      await shoeItem.save();
+      // Save the updated item. Validate only the changed stock, so an unrelated
+      // bad field cannot reject the reversal.
+      await shoeItem.save({ validateModifiedOnly: true });
       console.log(`✅ Stock reversed for standalone item ${item.item}: +${quantity} available, -${quantity} committed`);
     }
   } catch (error) {

@@ -5,6 +5,13 @@ import { checkAndCreateReorderAlerts } from "./reorderNotification.js";
 import { updateMonthlyStockForSale } from "./monthlyStockTracking.js";
 
 /**
+ * A stock update validates only the fields it changes. Validating the whole
+ * document let an unrelated bad value (such as a category outside the allowed
+ * list) reject every stock save of that item, after the invoice had saved.
+ */
+export const STOCK_SAVE_OPTIONS = { validateModifiedOnly: true };
+
+/**
  * COMPREHENSIVE WAREHOUSE NAME MAPPING - Covers ALL store variations
  */
 const ULTRA_WAREHOUSE_MAPPING = {
@@ -263,14 +270,64 @@ export const updateStockOnInvoiceCreateUltra = async (lineItems, warehouse) => {
   }
 };
 /**
+ * How a line item is identified when looking up its stock row
+ */
+const describeLineItem = (item) => {
+  const itemCode = item?.itemCode || item?.item || item?.sku || 'Unknown';
+  return {
+    itemCode,
+    itemGroupId: item?.itemData?.itemGroupId || item?.itemGroupId,
+    itemName: item?.itemData?.itemName || item?.itemData?.name || item?.item || itemCode,
+    itemSku: item?.itemData?.sku || item?.itemSku || itemCode,
+  };
+};
+
+/**
+ * Reads, without changing anything, the stock that selling this line item would
+ * deduct from: the same item and warehouse row updateStockOnInvoiceCreate uses.
+ * Returns { itemName, found, stockOnHand }.
+ */
+export const getStockForInvoiceLine = async (lineItem, warehouse) => {
+  const { itemCode, itemGroupId, itemName, itemSku } = describeLineItem(lineItem);
+  const notFound = { itemName, found: false, stockOnHand: 0 };
+
+  try {
+    let warehouseStocks;
+    if (itemGroupId) {
+      const group = await ItemGroup.findById(itemGroupId).lean();
+      if (!group) return notFound;
+      const groupItemIndex = findItemInGroupUltra(group, lineItem.itemData, itemName, itemSku, itemCode);
+      if (groupItemIndex === -1) return notFound;
+      warehouseStocks = group.items[groupItemIndex].warehouseStocks;
+    } else {
+      const itemId = lineItem?.itemData?._id;
+      if (!itemId) return notFound;
+      const shoeItem = await ShoeItem.findById(itemId).lean();
+      if (!shoeItem) return notFound;
+      warehouseStocks = shoeItem.warehouseStocks;
+    }
+
+    const warehouseStockIndex = findWarehouseMatch(warehouseStocks, warehouse);
+    if (warehouseStockIndex === -1) return notFound;
+
+    return {
+      itemName,
+      found: true,
+      stockOnHand: parseFloat(warehouseStocks[warehouseStockIndex].stockOnHand) || 0,
+    };
+  } catch (error) {
+    // A malformed id cannot match any item.
+    if (error?.name === "CastError") return notFound;
+    throw error;
+  }
+};
+
+/**
  * Process individual item with ultra-enhanced logic
  */
 const processItemUltra = async (item, warehouse, quantity, results) => {
-  const itemCode = item.itemCode || item.item || item.sku || 'Unknown';
-  const itemGroupId = item.itemData?.itemGroupId || item.itemGroupId;
-  const itemName = item.itemData?.itemName || item.itemData?.name || item.item || itemCode;
-  const itemSku = item.itemData?.sku || item.itemSku || itemCode;
-  
+  const { itemCode, itemGroupId, itemName, itemSku } = describeLineItem(item);
+
   console.log(`   📋 Item Details:`);
   console.log(`      Code: ${itemCode}`);
   console.log(`      Name: ${itemName}`);
@@ -367,7 +424,7 @@ const processGroupItemUltra = async (itemGroupId, item, itemName, itemSku, itemC
     while (saveAttempts < maxAttempts) {
       try {
         group.markModified('items');
-        await group.save();
+        await group.save(STOCK_SAVE_OPTIONS);
         break;
       } catch (saveError) {
         saveAttempts++;
@@ -501,7 +558,7 @@ const processStandaloneItemUltra = async (item, itemName, itemCode, warehouse, q
     while (saveAttempts < maxAttempts) {
       try {
         shoeItem.markModified('warehouseStocks');
-        await shoeItem.save();
+        await shoeItem.save(STOCK_SAVE_OPTIONS);
         break;
       } catch (saveError) {
         saveAttempts++;
