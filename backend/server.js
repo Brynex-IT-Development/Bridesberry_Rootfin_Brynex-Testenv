@@ -49,9 +49,10 @@ app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 app.use(cookieParser());
 
-// Public read-only product feed for external storefronts. Mounted before the
-// strict CORS check below so any website can call it (GET only).
-app.use("/api/public", PublicProductRoutes);
+// Public e-commerce integration API for external storefronts (Bridesberry).
+// Mounted before the strict CORS check below; secured via x-api-key header.
+const PUBLIC_API_PREFIX = process.env.PUBLIC_API_PREFIX || "/api/public";
+app.use(PUBLIC_API_PREFIX, PublicProductRoutes);
 
 const allowedOrigins = [
   "http://localhost:5173",

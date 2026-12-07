@@ -1,4 +1,5 @@
 // backend/route/PublicProductRoutes.js
+import crypto from "crypto";
 import express from "express";
 import cors from "cors";
 import { getPublicProducts, getPublicProductBySku } from "../controllers/PublicProductController.js";
@@ -6,39 +7,54 @@ import { createPublicOrder } from "../controllers/PublicOrderController.js";
 
 const router = express.Router();
 
-// Open CORS so an external storefront can call these from the browser.
-// Credentials are never sent.
+// Open CORS for external storefront / backend-to-backend integration.
 router.use(cors({
   origin: "*",
   methods: ["GET", "POST", "OPTIONS"],
   allowedHeaders: ["Content-Type", "x-api-key"],
 }));
 
-// Optional API key for the product feed. Set PUBLIC_API_KEY to require the
-// header "x-api-key" on every request. If unset, the feed is open.
-router.use((req, res, next) => {
-  const required = process.env.PUBLIC_API_KEY;
-  if (!required) return next();
-  if (req.headers["x-api-key"] !== required) {
-    return res.status(401).json({ message: "Invalid or missing API key" });
-  }
-  next();
-});
+const getConfiguredApiKey = () =>
+  (process.env.PUBLIC_API_KEY || process.env.ROOTFIN_API_KEY || "").trim();
 
-// Orders change stock and books money, so they always need the key.
-const requireOrderKey = (req, res, next) => {
-  const required = process.env.PUBLIC_API_KEY;
-  if (!required) {
-    return res.status(503).json({ message: "Order API is not configured (PUBLIC_API_KEY missing)" });
+const timingSafeMatch = (provided, expected) => {
+  if (typeof provided !== "string" || !provided) return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+};
+
+// Require a valid x-api-key header on all external e-commerce endpoints.
+export const requirePublicApiKey = (req, res, next) => {
+  if (req.method === "OPTIONS") return next();
+
+  const expected = getConfiguredApiKey();
+  if (!expected) {
+    return res.status(503).json({
+      success: false,
+      message: "Public API is not configured (PUBLIC_API_KEY missing)",
+    });
   }
-  if (req.headers["x-api-key"] !== required) {
-    return res.status(401).json({ message: "Invalid or missing API key" });
+
+  const provided = (req.headers["x-api-key"] || "").toString().trim();
+  if (!timingSafeMatch(provided, expected)) {
+    return res.status(401).json({
+      success: false,
+      message: "Invalid or missing API key",
+    });
   }
+
   next();
 };
 
+router.use(requirePublicApiKey);
+
+// GET /api/public/products?sku=<SKU> (or catalog list when sku is omitted)
 router.get("/products", getPublicProducts);
+// GET /api/public/products/:sku (alias for single-SKU lookup)
 router.get("/products/:sku", getPublicProductBySku);
-router.post("/orders", requireOrderKey, createPublicOrder);
+// POST /api/public/orders (idempotent stock deduction + sales invoice creation)
+router.post("/orders", createPublicOrder);
 
 export default router;
