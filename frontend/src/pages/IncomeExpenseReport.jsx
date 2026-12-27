@@ -8,6 +8,7 @@ import useSidebar from "../hooks/useSidebar";
 import { baseExpenseCats } from "../config/expenseCategories.js";
 import { useActiveStores } from "../utils/storeService.js";
 import { canViewAdminOnlyTransactions } from "../utils/adminTransactionVisibility.js";
+import { classifyMongoTransaction } from "../utils/incomeExpenseClassification.js";
 
 const TWS_BASE = "https://rentalapi.rootments.live/api/GetBooking";
 
@@ -34,7 +35,7 @@ const EXPENSE_CATEGORIES = new Set([
   "petty expenses","staff reimbursement","maintenance expenses","telephone internet",
   "utility bill","salary","rent","courier charges","asset purchase","promotion_services",
   "spot incentive","other expenses","shoe sales return",
-  "shirt sales return","dry cleaning","altration","material","travel exp","fuel exp",
+  "shirt sales return","jewellery sales return","jewelry sales return","dry cleaning","altration","material","travel exp","fuel exp",
   "waste management","water charges","printing stationary","staff welfare",
   "staff accommodation","incentive","compensation","write off",
   "office supplies","bank fees and charges","travel expense","directors travelling expense",
@@ -130,8 +131,17 @@ const CATEGORY_LABEL_MAP = {
   "cash to bank":                       "Cash to Bank",
   "write off":                          "Write Off",
   "promotion_services":                 "Promotion / Services",
+  "jewellery sales":                    "Jewellery Sales",
+  "jewelry sales":                      "Jewellery Sales",
+  "online jewellery sales":             "Online Jewellery Sales",
+  "jewellery sales return":             "Jewellery Sales Return",
+  "jewelry sales return":               "Jewellery Sales Return",
+  "shoe sales":                         "Shoe Sales",
+  "shirt sales":                        "Shirt Sales",
+  "mixed sales":                        "Mixed Sales",
   "shoe sales return":                  "Shoe Sales Return",
   "shirt sales return":                 "Shirt Sales Return",
+  "mixed sales return":                 "Mixed Sales Return",
   "returnable income":                  "Returnable Income",
   "security refund":                    "Security Refund",
   "holded security refund":             "Security Refund",
@@ -483,104 +493,23 @@ export default function IncomeExpenseReport() {
       const mongoHoldedSecurity = [];
 
       mongoTxns.forEach(t => {
-        const tp  = (t.type || "").toLowerCase();
-        const sub = (t.subCategory || "").toLowerCase().trim();
-        const cat = (t.category || "").toLowerCase().trim();
-        const inv = (t.invoiceNo || "").toUpperCase();
-        const isShoeOrShirtSale = sub === "shoe sales" || sub === "shirt sales" || sub === "mixed sales"
-          || cat === "shoe sales" || cat === "shirt sales" || cat === "mixed sales";
-        const isSalesReturn = sub === "shoe sales return" || sub === "shirt sales return" || sub === "mixed sales return"
-          || cat === "shoe sales return" || cat === "shirt sales return" || cat === "mixed sales return";
-        const isReturnInvoice = inv.startsWith("RTN-") || inv.startsWith("RET-");
+        const classified = classifyMongoTransaction(t, {
+          expenseCategories: EXPENSE_CATEGORIES,
+          userCanSeeAdminExpenses,
+          fallbackLocCode: locCode,
+        });
+        if (!classified) return;
 
-        const rmk = (t.remark || t.remarks || "").toUpperCase();
-        const expType = (t.expenseType || "").toLowerCase().trim();
-        const isDirectOrIndirect = expType === "direct" || expType === "indirect" ||
-          rmk.includes("[DIRECT") || rmk.includes("[INDIRECT") ||
-          tp === "direct" || tp === "indirect" || tp === "direct expense" || tp === "indirect expense";
-
-        const isBankToCash = cat === "bank to cash" || sub === "bank to cash" || cat.includes("bank to cash") || sub.includes("bank to cash") || cat.includes("cash to branch") || sub.includes("cash to branch");
-        const isCashToBank = !isBankToCash && (cat === "bulk amount transfer" || cat === "cash to bank" || sub === "bulk amount transfer" || sub === "cash to bank" || tp === "money transfer");
-        
-        const isExpenseCategory = tp === "expense" || isDirectOrIndirect || EXPENSE_CATEGORIES.has(cat);
-        const isActualExpense = isExpenseCategory || isReturnInvoice;
-
-        // Skip non-expense and non-shoe/shirt sales that have INV- or RTN- prefix
-        if (!isActualExpense && !isShoeOrShirtSale && !isSalesReturn && !isReturnInvoice && (inv.startsWith("INV-") || inv.startsWith("RTN-") || inv.startsWith("RET-"))) return;
-
-        if (t.isAdminLevel && !userCanSeeAdminExpenses) {
-          return; // Skip every admin-only income or expense for store users
-        }
-
-        const normalizedCategory = (isShoeOrShirtSale && isActualExpense) 
-          ? "Sales Return"
-          : isShoeOrShirtSale 
-            ? "Sales" 
-            : isSalesReturn 
-              ? "Sales Return" 
-              : isReturnInvoice 
-                ? "Return Invoice" 
-                : isBankToCash 
-                  ? "Bank to Cash" 
-                  : isCashToBank 
-                    ? "Cash to Bank" 
-                    : (t.category || "Uncategorized");
-
-        let normalizedSubCategory = (isShoeOrShirtSale && isActualExpense)
-          ? ((sub === "shoe sales" || cat === "shoe sales") ? "Shoe Sales Return" 
-             : (sub === "shirt sales" || cat === "shirt sales") ? "Shirt Sales Return" 
-             : "Mixed Sales Return")
-          : isShoeOrShirtSale 
-            ? (t.subCategory || t.category || "Sales") 
-            : isSalesReturn 
-              ? (t.subCategory || t.category || "Sales Return") 
-              : isReturnInvoice 
-                ? (t.subCategory || "Sales Return") 
-                : isBankToCash 
-                  ? "Bank to Cash" 
-                  : isCashToBank 
-                    ? "Cash to Bank" 
-                    : (t.subCategory || t.category || "");
-
-        const originalSubCategory = normalizedSubCategory;
-
-        if (isExpenseCategory && userCanSeeAdminExpenses && !isReturnInvoice) {
-          normalizedSubCategory = t.isAdminLevel ? "Admin Entry" : "Store Entry";
-        }
-
-        const row = {
-          date: (t.date || "").split("T")[0],
-          invoiceNo: t.invoiceNo || t.locCode || "",
-          customerName: t.customerName || "",
-          category: normalizedCategory,
-          originalCategory: t.category || "",
-          subCategory: normalizedSubCategory,
-          originalSubCategory: originalSubCategory,
-          remark: t.remark || t.remarks || "",
-          cash: Number(t.cash || 0),
-          rbl:  Number(t.rbl || t.rblRazorPay || 0),
-          bank: Number(t.bank || 0),
-          upi:  Number(t.upi || 0),
-          locCode: t.locCode || locCode,
-          _id: t._id,
-          hasAttachment: Boolean(t.hasAttachment),
-          paymentMethod: t.paymentMethod || "",
-        };
-
-        if (isBankToCash) {
-          mongoBankToCash.push(row);
-        } else if (isCashToBank) {
-          mongoCashToBank.push(row);
-        } else if (cat.includes("security refund") || sub.includes("security refund") || (tp === "return" && !isSalesReturn && !isReturnInvoice)) {
-          row.category = "Security Refund";
-          row.subCategory = "Security Refund";
-          mongoHoldedSecurity.push(row);
-        } else if (isReturnInvoice || tp === "return" || isSalesReturn) {
-          mongoExpense.push(row);
-        } else if (tp === "income") {
-          mongoIncome.push(row);
-        } else if (isExpenseCategory) {
-          mongoExpense.push(row);
+        if (classified.bucket === "bankToCash") {
+          mongoBankToCash.push(classified.row);
+        } else if (classified.bucket === "cashToBank") {
+          mongoCashToBank.push(classified.row);
+        } else if (classified.bucket === "securityRefund") {
+          mongoHoldedSecurity.push(classified.row);
+        } else if (classified.bucket === "expense") {
+          mongoExpense.push(classified.row);
+        } else if (classified.bucket === "income") {
+          mongoIncome.push(classified.row);
         }
       });
 
@@ -743,7 +672,7 @@ export default function IncomeExpenseReport() {
     ].map(t => getCategoryLabel(t.category || "Uncategorized")))];
     
     const predefined = [
-      "Booking", "RentOut", "Returnable Income", "Security Refund", "Cancel",
+      "Booking", "RentOut", "Jewellery Sales", "Returnable Income", "Security Refund", "Cancel",
       "Sales", "Sales Return", "Bank to Cash", "Cash to Bank", "Return Invoice",
       ...baseExpenseCats.map((category) => category.label),
     ];
@@ -811,11 +740,15 @@ export default function IncomeExpenseReport() {
           const isRentOut = cat === "RentOut";
           const tCash = isRentOut ? (t.amount || 0) : (t.cash || 0);
           const tTotal = tCash + (isRentOut ? 0 : (t.rbl || 0) + (t.bank || 0) + (t.upi || 0));
+          const customerInvoice =
+            t.customerName && t.invoiceNo && t.invoiceNo !== t.locCode && t.invoiceNo !== t.customerName
+              ? `${t.customerName} (${t.invoiceNo})`
+              : (t.customerName || t.invoiceNo || "");
           rows.push([
             "INCOME",
             t.date || "",
             getCategoryLabel(cat),
-            t.customerName || t.invoiceNo || "",
+            customerInvoice,
             t.remark || "",
             getBranchName(t.locCode),
             tCash,
@@ -1006,7 +939,7 @@ export default function IncomeExpenseReport() {
           {/* Direct Transaction Rows or Subcategories */}
           {isCatExp && (
             <>
-              {(cat === "Sales" || cat === "Sales Return" || (typeLabel === "EXPENSE" && userCanSeeAdminExpenses)) ? (
+              {(cat === "Sales" || cat === "Sales Return" || (cat === "Jewellery Sales" && Object.keys(g.subCategories).length > 1) || (typeLabel === "EXPENSE" && userCanSeeAdminExpenses)) ? (
                 Object.keys(g.subCategories).map(sub => {
                   const sg = g.subCategories[sub];
                   const subKey = `${catKey}-${sub}`;
@@ -1052,6 +985,11 @@ export default function IncomeExpenseReport() {
                                   ? (t.remark || t.customerName || t.invoiceNo || "-")
                                   : (t.customerName || t.invoiceNo || "-")}
                               </span>
+                              {!isIncentiveCat && t.customerName && t.invoiceNo && t.invoiceNo !== t.locCode && t.invoiceNo !== t.customerName && (
+                                <span className="block text-[11px] font-mono not-italic text-slate-400">
+                                  {t.invoiceNo}
+                                </span>
+                              )}
                               {t.paymentMethod && <span className="mt-1 inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold uppercase not-italic text-slate-500">{t.paymentMethod}</span>}
                             </td>
                             <td className="px-4 py-2.5 text-gray-500 italic max-w-[220px]" title={t.remark || ""}>
@@ -1108,6 +1046,11 @@ export default function IncomeExpenseReport() {
                             ? (t.remark || t.customerName || t.invoiceNo || "-")
                             : (t.customerName || t.invoiceNo || "-")}
                         </span>
+                        {!isIncentiveCat && t.customerName && t.invoiceNo && t.invoiceNo !== t.locCode && t.invoiceNo !== t.customerName && (
+                          <span className="block text-[11px] font-mono not-italic text-slate-400">
+                            {t.invoiceNo}
+                          </span>
+                        )}
                         {t.paymentMethod && <span className="mt-1 inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold uppercase not-italic text-slate-500">{t.paymentMethod}</span>}
                       </td>
                       <td className="px-4 py-2.5 text-gray-500 italic max-w-[220px]" title={t.remark || ""}>
